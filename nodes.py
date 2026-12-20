@@ -7,7 +7,7 @@ a raised-cosine crossfade before being written once.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections import deque
 from fractions import Fraction
 import gc
@@ -35,6 +35,16 @@ from comfy_extras.nodes_seedvr import (
     SeedVR2Preprocess,
     SeedVR2TemporalChunk,
     SeedVR2TemporalMerge,
+)
+
+from .checkpoint import (
+    CHECKPOINT_VERSION,
+    CheckpointStore,
+    artifact_signature,
+    file_signature,
+    sha256_file,
+    stable_digest,
+    tensor_digest,
 )
 
 LOG = logging.getLogger("SeedVR2LongVideoStream")
@@ -206,19 +216,21 @@ def _original_video_file(video) -> Path | None:
 
 
 @contextmanager
-def _video_source(video, work_dir: Path):
+def _video_source(video, work_parent: Path):
     direct = _original_video_file(video)
     if direct is not None:
-        yield direct
+        yield direct, {"kind": "video_file", **file_signature(direct)}
         return
     save_to = getattr(video, "save_to", None)
     if not callable(save_to):
         raise ValueError("VIDEO input is neither a file-backed VideoFromFile nor exportable via save_to().")
-    staged = work_dir / f"connected_{uuid.uuid4().hex[:10]}.mp4"
-    save_to(str(staged))
-    if not staged.is_file() or staged.stat().st_size <= 0:
-        raise RuntimeError("Connected VIDEO could not be staged to disk.")
-    yield staged
+    work_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"source_{uuid.uuid4().hex[:10]}_", dir=work_parent) as staged_dir:
+        staged = Path(staged_dir) / "connected.mp4"
+        save_to(str(staged))
+        if not staged.is_file() or staged.stat().st_size <= 0:
+            raise RuntimeError("Connected VIDEO could not be staged to disk.")
+        yield staged, {"kind": "staged_video", "size": int(staged.stat().st_size), "sha256": sha256_file(staged)}
 
 
 def _frames_to_bytes(frames: torch.Tensor):
@@ -316,6 +328,8 @@ class SeedVR2LongVideoStream:
                 "filename_prefix": ("STRING", {"default": "video/SeedVR2LongVideo"}),
             },
             "optional": {
+                "resume": ("BOOLEAN", {"default": True,
+                                        "tooltip": "Resume from the last interrupted or failed run when input, models and settings still match. Turn off to discard that checkpoint and start over."}),
                 "video": ("VIDEO", {"tooltip": "Native ComfyUI VIDEO, e.g. from Load Video. Preferred: read lazily from disk."}),
                 "images": ("IMAGE", {"tooltip": "VHS-processed IMAGE frames, e.g. from VHS Load Video. Already resident in RAM."}),
                 "audio": ("AUDIO", {"tooltip": "Optional audio for IMAGE input; VIDEO sources copy their original audio automatically."}),
@@ -328,7 +342,7 @@ class SeedVR2LongVideoStream:
         }
 
     def upscale(self, model, vae, multiplier, window_frames, overlap_frames, seed, color_correction_method,
-                fps, inner_overlap, encoder, crf, filename_prefix, video=None, images=None, audio=None,
+                fps, inner_overlap, encoder, crf, filename_prefix, resume=True, video=None, images=None, audio=None,
                 tile_size=512, tile_overlap=128, temporal_size=64, temporal_overlap=8, prompt=None, unique_id=None):
         if video is None and images is None:
             raise ValueError("Connect either a native VIDEO or VHS-processed IMAGE frames.")
@@ -359,12 +373,14 @@ class SeedVR2LongVideoStream:
         segment_paths: list[Path] = []
         written = 0
         windows_processed = 0
+        resumed_windows = 0
         pbar = None
         width = height = None
         out_width = out_height = None
         source_for_audio = None
         audio_encode_from_wav = False
         inner_chunk_frames = None
+        checkpoint = None
 
         from nodes import KSampler, VAEDecodeTiled, VAEEncodeTiled
         sampler = KSampler()
@@ -425,27 +441,117 @@ class SeedVR2LongVideoStream:
             return result, n_chunks
 
         try:
-            with tempfile.TemporaryDirectory(prefix=f"{uuid.uuid4().hex[:12]}_", dir=work_parent) as work_name:
-                work = Path(work_name)
+            with ExitStack() as stack:
                 if video is not None:
-                    with _video_source(video, work) as source:
-                        import imageio_ffmpeg
-                        reader = imageio_ffmpeg.read_frames(str(source), pix_fmt="rgb24")
+                    video_source, input_signature = stack.enter_context(_video_source(video, work_parent))
+                else:
+                    video_source = None
+                    frames_all = images
+                    if frames_all.ndim == 3:
+                        frames_all = frames_all.unsqueeze(0)
+                    input_signature = {
+                        "kind": "image_batch",
+                        "shape": [int(v) for v in frames_all.shape],
+                        "dtype": str(frames_all.dtype),
+                        "sha256": tensor_digest(frames_all),
+                    }
+                model_signature = artifact_signature(model, "model")
+                vae_signature = artifact_signature(vae, "vae")
+                config = {
+                    "version": CHECKPOINT_VERSION,
+                    "mode": "video" if video is not None else "image",
+                    "input": input_signature,
+                    "model": model_signature,
+                    "vae": vae_signature,
+                    "params": {
+                        "multiplier": float(multiplier),
+                        "window_frames": int(window_frames),
+                        "overlap_frames": int(overlap_frames),
+                        "seed": int(seed),
+                        "color_correction_method": str(color_correction_method),
+                        "fps_widget": str(_fps_fraction(float(fps))),
+                        "inner_overlap": int(inner_overlap),
+                        "encoder": str(encoder),
+                        "crf": int(crf),
+                        "tile_size": int(tile_size),
+                        "tile_overlap": int(tile_overlap),
+                        "temporal_size": int(temporal_size),
+                        "temporal_overlap": int(temporal_overlap),
+                    },
+                }
+                checkpoint_key = stable_digest(config)
+                slot_key = stable_digest({
+                    "version": CHECKPOINT_VERSION,
+                    "mode": config["mode"],
+                    "input": input_signature,
+                    "model": model_signature,
+                    "vae": vae_signature,
+                })
+                checkpoint_dir = work_parent / f"checkpoint-{slot_key[:32]}"
+                if resume:
+                    checkpoint = CheckpointStore(checkpoint_dir, checkpoint_key, config)
+                    work = checkpoint.directory
+                    if checkpoint.loaded:
+                        segment_paths = [work / name for name in checkpoint.segments]
+                        written = checkpoint.written
+                        windows_processed = checkpoint.windows_processed
+                        inner_chunk_frames = checkpoint.inner_chunk_frames
+                        pending = checkpoint.pending
+                        resumed_windows = windows_processed
+                        LOG.info("SeedVR2 Long Video: checkpoint has %d completed windows, %d encoded frames, "
+                                 "input_finished=%s; elapsed timer restarts for this attempt",
+                                 windows_processed, written, checkpoint.input_finished)
+                    else:
+                        pending = None
+                else:
+                    pending = None
+                    if checkpoint_dir.exists():
                         try:
-                            meta = next(reader)
-                            width, height = map(int, meta["size"])
-                            output_fps = _fps_fraction(float(meta["fps"]))
-                            pix_frames = _fps_fraction(float(meta["fps"]))
-                            out_width, out_height = (int(round(width * float(multiplier))), int(round(height * float(multiplier))))
-                            total_estimate = max(1, int(round(float(meta.get("duration", 0.0)) * float(pix_frames))))
-                            if comfy.utils.PROGRESS_BAR_ENABLED:
-                                pbar = comfy.utils.ProgressBar(total_estimate)
-                            source_for_audio = source
-                            LOG.info("SeedVR2 Long Video: VIDEO=%s %dx%d @ %s fps, estimated %d frames; window=%d overlap=%d encoder=%s",
-                                     source, width, height, output_fps, total_estimate, window_frames, overlap_frames, encoder)
-                            pending = None
+                            shutil.rmtree(checkpoint_dir)
+                            LOG.info("SeedVR2 Long Video: resume disabled; discarded checkpoint %s", checkpoint_dir.name)
+                        except OSError as exc:
+                            LOG.warning("SeedVR2 Long Video: could not discard checkpoint %s: %s", checkpoint_dir, exc)
+                    work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"{uuid.uuid4().hex[:12]}_", dir=work_parent)))
+                if video is not None:
+                    import imageio_ffmpeg
+                    reader = imageio_ffmpeg.read_frames(str(video_source), pix_fmt="rgb24")
+                    try:
+                        meta = next(reader)
+                        width, height = map(int, meta["size"])
+                        output_fps = _fps_fraction(float(meta["fps"]))
+                        pix_frames = _fps_fraction(float(meta["fps"]))
+                        out_width, out_height = (int(round(width * float(multiplier))), int(round(height * float(multiplier))))
+                        total_estimate = max(1, int(round(float(meta.get("duration", 0.0)) * float(pix_frames))))
+                        if comfy.utils.PROGRESS_BAR_ENABLED:
+                            pbar = comfy.utils.ProgressBar(total_estimate)
+                        if pbar is not None and written:
+                            pbar.update_absolute(written, total_estimate)
+                        source_for_audio = video_source
+                        LOG.info("SeedVR2 Long Video: VIDEO=%s %dx%d @ %s fps, estimated %d frames; window=%d overlap=%d encoder=%s",
+                                 video_source, width, height, output_fps, total_estimate, window_frames, overlap_frames, encoder)
+                        if not (checkpoint is not None and checkpoint.loaded and checkpoint.input_finished):
                             buf: deque[bytes] = deque()
                             carry = 0
+                            if checkpoint is not None and checkpoint.loaded and windows_processed:
+                                next_start = windows_processed * (window_frames - overlap_frames)
+                                for _ in range(next_start):
+                                    try:
+                                        next(reader)
+                                    except StopIteration as exc:
+                                        raise RuntimeError(
+                                            f"Checkpoint expects input frame {next_start}, but the video ended during resume."
+                                        ) from exc
+                                if overlap_frames > 0:
+                                    for _ in range(overlap_frames):
+                                        try:
+                                            buf.append(next(reader))
+                                        except StopIteration as exc:
+                                            raise RuntimeError("Checkpoint overlap is longer than the remaining video during resume.") from exc
+                                    carry = len(buf)
+                                if pending is None and overlap_frames > 0:
+                                    raise RuntimeError("Checkpoint is missing its pending overlap tensor.")
+                                LOG.info("SeedVR2 Long Video: resuming at input frame %d with %d carried overlap frames; reusing %d windows",
+                                         next_start, carry, resumed_windows)
                             while True:
                                 mm.throw_exception_if_processing_interrupted()
                                 while len(buf) < window_frames:
@@ -458,6 +564,10 @@ class SeedVR2LongVideoStream:
                                     if pending is not None:
                                         emit(pending)
                                         pending = None
+                                    if checkpoint is not None and windows_processed > 0 and not checkpoint.input_finished:
+                                        checkpoint.commit(windows_processed=windows_processed, written=written,
+                                                          segment_paths=segment_paths, pending=pending,
+                                                          inner_chunk_frames=inner_chunk_frames, input_finished=True)
                                     break
                                 valid = len(buf)
                                 frames = torch.stack([
@@ -489,6 +599,10 @@ class SeedVR2LongVideoStream:
                                             emit(result[overlap_frames:valid])
                                         pending = None
                                 del result
+                                if checkpoint is not None:
+                                    checkpoint.commit(windows_processed=windows_processed, written=written,
+                                                      segment_paths=segment_paths, pending=pending,
+                                                      inner_chunk_frames=inner_chunk_frames, input_finished=not full)
                                 if full and overlap_frames > 0:
                                     carry = overlap_frames
                                     for _ in range(window_frames - overlap_frames):
@@ -504,18 +618,21 @@ class SeedVR2LongVideoStream:
                             if pending is not None:
                                 emit(pending)
                                 pending = None
-                        finally:
-                            reader.close()
+                                if checkpoint is not None:
+                                    checkpoint.commit(windows_processed=windows_processed, written=written,
+                                                      segment_paths=segment_paths, pending=pending,
+                                                      inner_chunk_frames=inner_chunk_frames, input_finished=True)
+                    finally:
+                        reader.close()
                 else:
-                    frames_all = images
-                    if frames_all.ndim == 3:
-                        frames_all = frames_all.unsqueeze(0)
                     total_estimate = int(frames_all.shape[0])
                     height, width = int(frames_all.shape[1]), int(frames_all.shape[2])
                     output_fps = _fps_fraction(float(fps))
                     out_width, out_height = (int(round(width * float(multiplier))), int(round(height * float(multiplier))))
                     if comfy.utils.PROGRESS_BAR_ENABLED:
                         pbar = comfy.utils.ProgressBar(total_estimate)
+                    if pbar is not None and written:
+                        pbar.update_absolute(written, total_estimate)
                     if audio is not None:
                         wav_path = work / "connected_audio.wav"
                         _write_wav(audio, wav_path)
@@ -524,9 +641,16 @@ class SeedVR2LongVideoStream:
                     LOG.info("SeedVR2 Long Video: IMAGE batch=%s %dx%d, widget fps=%s; window=%d overlap=%d encoder=%s",
                              tuple(frames_all.shape), width, height, output_fps, window_frames, overlap_frames, encoder)
                     step = window_frames - overlap_frames
-                    pending = None
-                    starts = list(range(0, total_estimate, step))
-                    for index, start in enumerate(starts):
+                    starts = []
+                    start = 0
+                    while start < total_estimate:
+                        starts.append(start)
+                        if start + window_frames >= total_estimate:
+                            break
+                        start += step
+                    if windows_processed > len(starts):
+                        raise RuntimeError("Checkpoint reports more windows than the connected IMAGE batch contains.")
+                    for index, start in enumerate(starts[windows_processed:], start=windows_processed):
                         mm.throw_exception_if_processing_interrupted()
                         end = min(start + window_frames, total_estimate)
                         valid = end - start
@@ -560,6 +684,10 @@ class SeedVR2LongVideoStream:
                         del result
                         if pending is None and not final_window:
                             raise RuntimeError("Overlap state was lost before the end of the IMAGE stream.")
+                        if checkpoint is not None:
+                            checkpoint.commit(windows_processed=windows_processed, written=written,
+                                              segment_paths=segment_paths, pending=pending,
+                                              inner_chunk_frames=inner_chunk_frames, input_finished=final_window)
                     if pending is not None:
                         emit(pending)
                         pending = None
@@ -597,6 +725,9 @@ class SeedVR2LongVideoStream:
                 if result.returncode != 0 or not partial_final.is_file() or partial_final.stat().st_size <= 0:
                     raise RuntimeError(f"Final mux failed: {result.stderr[-2500:]}")
                 os.replace(partial_final, destination)
+                if checkpoint is not None:
+                    checkpoint.discard()
+                    checkpoint = None
         finally:
             try:
                 if work_parent.is_dir() and not any(work_parent.iterdir()):
@@ -604,7 +735,8 @@ class SeedVR2LongVideoStream:
             except OSError:
                 pass
         elapsed = time.monotonic() - started
-        summary = (f"{written} frames, {out_width}x{out_height}, {windows_processed} windows, "
+        resumed_note = f" ({resumed_windows} resumed)" if resumed_windows else ""
+        summary = (f"{written} frames, {out_width}x{out_height}, {windows_processed} windows{resumed_note}, "
                    f"{len(segment_paths)} segments, {elapsed:.1f}s, encoder={encoder}, crf={crf}")
         LOG.info("SeedVR2 Long Video complete: %s -> %s", summary, destination)
         video_output = _video_from_path(destination)

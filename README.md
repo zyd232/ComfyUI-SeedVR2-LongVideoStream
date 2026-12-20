@@ -68,7 +68,7 @@ The example stores the tested filenames (`man_in_the_rain.mp4`, `SeedVR\seedvr2_
 | `images` | `IMAGE` | All finished frames as an RGB float32 tensor. Decoded only when you connect this output to a downstream node. |
 | `audio` | `AUDIO` | Audio decoded from the final MP4. Decoded only when connected. Empty if there is no audio. |
 | `video_path` | `STRING` | Full path of the final MP4. |
-| `report` | `STRING` | Frame count, size, windows processed, elapsed time, encoder. |
+| `report` | `STRING` | Frame count, size, window count (including reused windows), segment count, elapsed time for this attempt, encoder. |
 
 If `images` or `audio` is not connected, it is left empty and costs no extra memory. See the long-video notes below before connecting `images`.
 
@@ -85,6 +85,7 @@ If `images` or `audio` is not connected, it is left empty and costs no extra mem
 | `encoder` | `libx264` | `libx264` is the compatible CPU encoder; `h264_nvenc` uses NVIDIA hardware encoding. |
 | `crf` | 16 | Quality setting for the encoded final video. Lower is higher quality and larger. |
 | `fps` | 24.0 | Output frame rate for IMAGE input only. VIDEO input uses its own detected frame rate. |
+| `resume` | true | Reuse completed windows after an interrupted or failed run. Turn off to discard the matching checkpoint and start over. |
 | `filename_prefix` | `video/SeedVR2LongVideo` | Output name, relative to ComfyUI's `output` folder. |
 | `tile_size`, `tile_overlap`, `temporal_size`, `temporal_overlap` | 512, 128, 64, 8 | VAE tiling controls. Normally leave these alone; lower them if VAE memory runs out. |
 
@@ -107,11 +108,36 @@ If `images` or `audio` is not connected, it is left empty and costs no extra mem
 - For per-frame effects on a long video, process it in smaller windows with a separate window reader, writing each processed window to disk. The `images` output is an all-at-once convenience output, not a streaming frame feed.
 - The connected `audio` output is decoded as stereo 44.1kHz float32 PCM (about 1.2 GiB per hour). Leave it disconnected unless a downstream node needs audio samples.
 
+## Resume after an interruption or failure
+
+`resume` is on by default. Checkpoints belong to unfinished work, not only to runs that reported an error. After each completed window, the node atomically commits its encoded segments and the tail prediction still needed for cross-window blending to a checkpoint before moving to the next window. If inference, segment encoding, or final muxing fails, or you cancel or interrupt the task, close the ComfyUI window, or the server process exits before completion, queue the same graph again with the same input and settings:
+
+- Committed windows are not recomputed; work continues from the first uncommitted window. The window that was in flight when the run stopped is recomputed, so at most roughly one window of inference is lost. If the run stops before its first window is committed, there is no progress to reuse yet.
+- Cancelling a task, closing the ComfyUI window, or ending the server process leaves committed windows on disk. Closing or refreshing only the browser page does not interrupt the server-side task: it keeps running and deletes its checkpoint when it succeeds.
+- If every window finished and only final muxing was interrupted, retrying only muxes again and does not rerun inference.
+- Retries reuse the `frames_per_chunk` chosen by the first automatic chunking pass instead of selecting different internal chunks based on then-current free VRAM.
+- The report notes reused work, for example `5 windows (2 resumed)`. Its elapsed time covers only the current attempt, not the sum of all retries.
+
+Checkpoints live in `output/_seedvr2_longvideo_work/checkpoint-.../` and contain `manifest.json`, `segment_*.mp4`, and `pending_*.npy` holding the overlap tail. The tail is raw float32 and takes about `overlap_frames × output height × output width × 3 × 4` bytes: roughly 0.8 GB (759 MiB) at 4K with the default overlap of 8 frames. Successful runs delete their checkpoint automatically; unfinished runs keep it.
+
+A successful run leaves nothing to resume: queuing the same graph again after it completed starts over from the first window and writes a new output. Checkpoints are only kept while a run has not completed successfully.
+
+Old progress is not reused, and the run starts over, when any of these change:
+
+- **Input:** a VIDEO file's path, size or modification time; the SHA-256 of a VIDEO that had to be exported to a temporary file; or the contents of an IMAGE batch. IMAGE input hashes the whole batch once per attempt, which adds some startup time for very large batches.
+- **Models:** a MODEL/VAE's source file, quantization dtype or class. Current ComfyUI builds expose the loader's model file path, size and modification time. Older builds without that metadata fall back to in-process object identity, so checkpoints cannot be resumed after restarting ComfyUI there.
+- **Settings:** `multiplier`, `window_frames`, `overlap_frames`, `seed`, `color_correction_method`, `fps`, `inner_overlap`, `encoder`, `crf`, or the VAE tiling settings. There is one checkpoint slot per input, model and VAE; changing settings replaces its old checkpoint. The fingerprint includes the `fps` widget even for VIDEO input, where it is otherwise ignored, so changing it conservatively invalidates the checkpoint.
+- **`resume` turned off:** discards the checkpoint for that input and model and runs this attempt in an ordinary temporary directory from the start.
+
+Two settings are deliberately outside the fingerprint. Changing only `filename_prefix` still resumes and writes the result under the new prefix. For IMAGE input, changing only the optional `audio` still reuses the video segments and uses the new audio for the final mux. Changing the input or the MODEL/VAE selects a different checkpoint slot instead; the new job does not read the old slot's progress, and the old checkpoint remains for the original input and models.
+
+Different inputs or models get separate checkpoint directories. Once an old unfinished job no longer needs to be resumed, you can delete `output/_seedvr2_longvideo_work/` while nothing is running to reclaim the disk space. Checkpoints are saved only at window boundaries; native internal chunks that finished inside an uncommitted window are not recovered separately.
+
 ## Good to know
 
 - Output is H.264 MP4 with the input frame rate. VIDEO input keeps its original audio when compatible, otherwise the audio is converted to AAC in the MP4. IMAGE input adds audio only when you connect the optional `audio` input.
 - Adjacent windows are blended with raised-cosine weights. This smooths transitions but cannot guarantee an invisible seam; check fast-motion shots. If you see ghosting around a transition, try a smaller `overlap_frames`, or a different `window_frames`/`seed`.
-- Fixed seed is used for every window. Temporary working files live under `output/_seedvr2_longvideo_work/` and are cleaned automatically. There is no resume-after-failure support yet.
+- Fixed seed is used for every window. On success, the run's checkpoint and temporary files under `output/_seedvr2_longvideo_work/` are cleaned automatically. If the run fails or is interrupted before completion, the checkpoint is kept for the next retry; see "Resume after an interruption or failure" above.
 
 ## License
 

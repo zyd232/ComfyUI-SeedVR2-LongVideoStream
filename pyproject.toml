@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-seedvr2-longvideo-stream"
 description = "A ComfyUI node that upscales long videos with SeedVR2 using overlapping, disk-backed windows."
-version = "0.2.0"
+version = "0.3.0"
 license = { file = "LICENSE" }
 
 [project.urls]
