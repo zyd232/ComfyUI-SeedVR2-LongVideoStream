@@ -4,13 +4,13 @@
 
 [![English](https://img.shields.io/badge/English-README-blue)](README.md)
 
-**在 ComfyUI 里用 SeedVR2 放大长视频，不用把整条片子塞进内存。**
+**在 ComfyUI 里用 SeedVR2 放大长视频：分窗落盘、支持断点续跑，不用把整条片子塞进内存。**
 
 </div>
 
 ## 这是什么？
 
-这是一个 ComfyUI 自定义节点。它把视频分成互相重叠的几段，用 SeedVR2 逐段放大并写到磁盘，再把重叠部分融合成一条完整的 MP4。
+这是一个 ComfyUI 自定义节点。它把视频分成互相重叠的几段，用 SeedVR2 逐段放大并写到磁盘，再把重叠部分融合成一条完整的 MP4。已完成的窗口会保存为检查点，任务中断或失败后支持断点续跑。
 
 输入端支持 ComfyUI 原生 **VIDEO**（长视频推荐），也支持 VHS 处理后的 **IMAGE** 帧批次。模型和 VAE 用 ComfyUI 自带的加载器提供，本插件不包含模型权重。
 

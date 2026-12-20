@@ -4,13 +4,13 @@
 
 [![简体中文](https://img.shields.io/badge/简体中文-README-blue)](README.zh-CN.md)
 
-**Upscale long videos with SeedVR2 in ComfyUI — without keeping the whole video in memory.**
+**Upscale long videos with SeedVR2 in ComfyUI — disk-backed windows with resumable checkpoints, without keeping the whole video in memory.**
 
 </div>
 
 ## What is this?
 
-A single ComfyUI custom node for upscaling videos with SeedVR2. It processes the video in overlapping windows, saves each finished window to disk, then blends the overlaps into one smooth final MP4.
+A single ComfyUI custom node for upscaling videos with SeedVR2. It processes the video in overlapping windows, saves each finished window to disk, then blends the overlaps into one smooth final MP4. Finished windows are checkpointed, so an unfinished run can resume after an interruption or failure.
 
 You can feed it either a native ComfyUI **VIDEO** (recommended for long clips) or a VHS-processed **IMAGE** frame batch. The node uses the SeedVR2 model and VAE you load with ComfyUI's normal loaders; it does not bundle model weights.
 
